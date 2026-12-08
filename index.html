@@ -71,7 +71,11 @@
 const $ = id => document.getElementById(id);
 const cv = $('cv'), g = cv.getContext('2d');
 const PK = 256, RH = 42; // 파형 봉우리 한 칸의 샘플 수, 눈금자 높이
-let ctx, buf, peaks, name = 'music';
+let ctx, out, buf, peaks, name = 'music'; // ctx: 파일 풀기용, out: 재생용(재생 버튼을 누르는 순간에 만들어야 아이폰에서 소리가 난다)
+// 아이폰 무음 스위치가 켜져 있어도 소리가 나게 하는 소리 없는 오디오
+const hb = new Uint8Array(44 + 4000).fill(128, 44), hv = new DataView(hb.buffer);
+[[0, 0x46464952], [4, 36 + 4000], [8, 0x45564157], [12, 0x20746d66], [16, 16], [20, 0x00010001], [24, 8000], [28, 8000], [32, 0x00080001], [36, 0x61746164], [40, 4000]].forEach(([o, v]) => hv.setUint32(o, v, true));
+const hush = new Audio(URL.createObjectURL(new Blob([hb], { type: 'audio/wav' }))); hush.loop = true; hush.setAttribute('playsinline', '');
 let segs = [], undo = [], sel = -1;          // segs: 원본에서 가져올 구간 {s,e} (초)
 let bpm = 120, off = 0, bpb = 4, snap = 1;   // off: 첫 마디 시작 위치(초), snap 0 끔 1 마디 2 박
 let pps = 20, scroll = 0, head = 0, need = true;
@@ -212,7 +216,7 @@ function draw() {
 }
 function loop() {
   if (playing) {
-    head = playT0 + Math.max(0, ctx.currentTime - playC0);
+    head = playT0 + Math.max(0, out.currentTime - playC0);
     if (head >= total()) { head = total(); stop(); }
     const w = cv.clientWidth, hx = (head - scroll) * pps;
     if (hx > w * .92 || hx < 0) scroll = head - w * .1 / pps;
@@ -256,17 +260,20 @@ function seek(t) { const was = playing; stop(); head = t; if (was) play(); need 
 // ── 재생 ──
 function play() {
   if (!buf) return;
-  ctx.resume(); stop();
+  stop();
+  if (navigator.audioSession) navigator.audioSession.type = 'playback';
+  if (!out || out.state === 'closed') out = new (window.AudioContext || window.webkitAudioContext)();
+  out.resume(); hush.play().catch(() => {});
   if (head >= total() - .01) head = 0;
-  const c0 = ctx.currentTime + .05; let t = 0;
+  const c0 = out.currentTime + .05; let t = 0;
   for (const s of segs) {
     const d = s.e - s.s;
-    if (t + d > head) { const skip = Math.max(0, head - t), n = ctx.createBufferSource(); n.buffer = buf; n.connect(ctx.destination); n.start(c0 + Math.max(0, t - head), s.s + skip, d - skip); nodes.push(n); }
+    if (t + d > head) { const skip = Math.max(0, head - t), n = out.createBufferSource(); n.buffer = buf; n.connect(out.destination); n.start(c0 + Math.max(0, t - head), s.s + skip, d - skip); nodes.push(n); }
     t += d;
   }
   playT0 = head; playC0 = c0; playing = true; $('play').classList.add('on'); $('play').textContent = '■';
 }
-function stop() { nodes.forEach(n => { try { n.stop(); } catch (e) {} }); nodes = []; playing = false; $('play').classList.remove('on'); $('play').textContent = '▶'; }
+function stop() { nodes.forEach(n => { try { n.stop(); } catch (e) {} }); nodes = []; playing = false; hush.pause(); $('play').classList.remove('on'); $('play').textContent = '▶'; }
 $('play').onclick = () => playing ? stop() : play();
 $('home').onclick = () => { seek(0); scroll = -1e9; };
 
