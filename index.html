@@ -17,6 +17,7 @@
   button:active, .btn:active { background: #444; }
   #play { min-width: 56px; font-size: 17px; }
   #play.on { background: linear-gradient(#55e06f, #2fb84a); color: #06310f; }
+  #metro.on { background: linear-gradient(#b78cff, #8a55e6); color: #fff; }
   .lcd { flex: 1; display: flex; justify-content: space-around; background: #0e1113; border: 1px solid #000; border-radius: 6px; padding: 4px 2px; }
   .lcd div { text-align: center; }
   .lcd b, .lcd input, .lcd select { display: block; font: 600 19px ui-monospace, Menlo, monospace; color: #cfe6ff; background: none; border: 0; text-align: center; padding: 0; margin: 0 auto; }
@@ -38,7 +39,7 @@
   <label class="btn" for="f">열기</label>
   <div class="lcd">
     <div><b id="pos">1.1</b><small>마디.박</small></div>
-    <div><input id="bpm" type="number" inputmode="decimal" step="0.01" value="120"><small>템포</small></div>
+    <div><input id="bpm" type="number" inputmode="decimal" step="0.1" value="120"><small>템포</small></div>
     <div><select id="sig"><option value="4">4/4</option><option value="3">3/4</option><option value="2">2/4</option></select><small>박자</small></div>
     <div><b id="time">0:00.0</b><small>시간</small></div>
   </div>
@@ -54,6 +55,8 @@
   <button id="cut">✂ 자르기</button>
   <button id="del">지우기</button>
   <button id="undo">↩</button>
+  <span class="sp"></span>
+  <button id="metro">♩</button>
 </div>
 <div class="row">
   <button id="keep">이것만 남김</button>
@@ -65,21 +68,22 @@
 <div class="row">
   <span class="lab">템포</span><button id="half">÷2</button><button id="dbl">×2</button>
   <span class="lab">첫 박</span><button id="bl">◀</button><button id="br">▶</button>
-  <span class="lab">미세</span><button id="fl">◀</button><button id="fr">▶</button><span class="sp"></span><span class="lab">v3</span>
+  <span class="lab">미세</span><button id="fl">◀</button><button id="fr">▶</button><span class="sp"></span><span class="lab">v4</span>
 </div>
 <script>
 const $ = id => document.getElementById(id);
 const cv = $('cv'), g = cv.getContext('2d');
 const PK = 256, RH = 42; // 파형 봉우리 한 칸의 샘플 수, 눈금자 높이
 let ctx, buf, peaks, name = 'music';
-let segs = [], undo = [], sel = -1;          // segs: 원본에서 가져올 구간 {s,e} (초)
-let bpm = 120, off = 0, bpb = 4, snap = 1;   // off: 첫 마디 시작 위치(초), snap 0 끔 1 마디 2 박
-let pps = 20, scroll = 0, head = 0, need = true;
-let playing = false;
+let env, lowEnv, fps;                        // 박 찾기용: 소리가 커지는 정도(전체, 저음), 초당 칸 수
+let beats = [], first = 0, bpb = 4;          // beats: 원본 음원 속 박 위치(초). 곡 템포를 따라간다. first: 첫 박(마디 시작)인 박 번호
+let grid = [], gridVer = 0;                  // 타임라인 위의 박 {t, n, down, bar}
+let segs = [], undo = [], sel = -1, snap = 1, metro = false; // segs: 원본에서 가져올 구간 {s,e}(초), snap 0 끔 1 마디 2 박
+let pps = 20, scroll = 0, head = 0, need = true, playing = false;
 
 const total = () => segs.reduce((a, s) => a + s.e - s.s, 0);
-const beatLen = () => 60 / bpm, barLen = () => beatLen() * bpb;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const mod = (a, b) => ((a % b) + b) % b;
 let msgT;
 function say(s, keep) { $('msg').textContent = s; $('msg').style.display = 'block'; clearTimeout(msgT); if (!keep) msgT = setTimeout(() => $('msg').style.display = 'none', 2200); }
 
@@ -87,15 +91,14 @@ function say(s, keep) { $('msg').textContent = s; $('msg').style.display = 'bloc
 $('f').onchange = async e => {
   const file = e.target.files[0]; if (!file) return;
   ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
-  if (navigator.audioSession) navigator.audioSession.type = 'playback'; // 아이폰 무음 스위치여도 소리 나게
   say('불러오는 중…', true);
   try {
     const ab = await file.arrayBuffer();
     const b = await new Promise((ok, no) => ctx.decodeAudioData(ab, ok, no));
-    say('마디 분석 중…', true);
+    say('박자 분석 중…', true);
     await new Promise(r => setTimeout(r, 30));
     setBuffer(b, file.name.replace(/\.[^.]+$/, ''));
-    say('템포 ' + bpm + ' · 위 눈금을 끌면 마디 선이 움직여요');
+    say('위 눈금을 끌어 첫 박을 맞추세요');
   } catch (err) { say('이 파일은 열 수 없어요'); }
   e.target.value = '';
 };
@@ -106,22 +109,22 @@ function setBuffer(b, nm) {
   analyze();
   $('empty').style.display = 'none';
   pps = (cv.clientWidth - 20) / b.duration; scroll = -10 / pps;
-  $('bpm').value = bpm; need = true;
+  need = true;
 }
 
-// ── 템포·마디 찾기 ──
-// shortcut: 곡 전체가 한 템포라고 본다. 템포가 변하는 곡(라이브 연주)은 마디가 밀리므로 구간별 템포 지도가 필요해지면 고칠 것.
-function comb(on, P, nb) { // 주기 P(프레임)로 접었을 때 박이 얼마나 한곳에 모이는지
+// ── 템포·박 찾기 ──
+function comb(on, P, nb) { // 주기 P(칸)로 접었을 때 박이 얼마나 한곳에 모이는지
   const h = new Float32Array(nb);
   for (let i = 0; i < on.length; i++) { const f = i / P; h[((f - Math.floor(f)) * nb) | 0] += on[i]; }
-  let best = -1, bi = 0;
-  for (let b = 0; b < nb; b++) { const s = h[b] + .5 * (h[(b + 1) % nb] + h[(b + nb - 1) % nb]); if (s > best) { best = s; bi = b; } }
-  return [best, bi / nb * P];
+  let best = -1;
+  for (let b = 0; b < nb; b++) { const s = h[b] + .5 * (h[(b + 1) % nb] + h[(b + nb - 1) % nb]); if (s > best) best = s; }
+  return best;
 }
 function analyze() {
   const n = buf.length, sr = buf.sampleRate, L = buf.getChannelData(0), R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
   peaks = new Float32Array(Math.ceil(n / PK) * 2);
-  const hop = Math.round(sr / 200), fps = sr / hop, ne = Math.floor(n / hop);
+  const hop = Math.round(sr / 200), ne = Math.floor(n / hop);
+  fps = sr / hop;
   const en = new Float32Array(ne), el = new Float32Array(ne), a = 1 - Math.exp(-2 * Math.PI * 150 / sr);
   let lp = 0;
   for (let i = 0; i < n; i++) {
@@ -130,31 +133,67 @@ function analyze() {
     lp += a * (v - lp);
     if (k < ne) { en[k] += v * v; el[k] += lp * lp; }
   }
-  const rise = src => { const o = new Float32Array(ne); let prev = 0; for (let i = 0; i < ne; i++) { const x = Math.log(1 + 1000 * Math.sqrt(src[i] / hop)); o[i] = Math.max(0, x - prev); prev = x; } return o; };
-  const on = rise(en), lo = rise(el);
+  const rise = src => {
+    const o = new Float32Array(ne); let prev = 0, sq = 0;
+    for (let i = 0; i < ne; i++) { const x = Math.log(1 + 1000 * Math.sqrt(src[i] / hop)); o[i] = Math.max(0, x - prev); prev = x; sq += o[i] * o[i]; }
+    const sd = Math.sqrt(sq / Math.max(1, ne)) || 1; for (let i = 0; i < ne; i++) o[i] /= sd;
+    return o;
+  };
+  env = rise(en); lowEnv = el; // 저음은 크기 그대로 둔다(첫 박 고르기용)
   // 1) 대략: 자기상관 (60~200 BPM, 120 근처를 조금 더 믿음)
   let best = 0, bl = Math.round(fps / 2);
   for (let lag = Math.round(fps * 60 / 200); lag <= Math.round(fps * 60 / 60); lag++) {
-    let s = 0; for (let i = lag; i < ne; i++) s += on[i] * on[i - lag];
+    let s = 0; for (let i = lag; i < ne; i++) s += env[i] * env[i - lag];
     s = s / (ne - lag) * Math.exp(-.5 * Math.pow(Math.log2(60 * fps / lag / 120) / .8, 2));
     if (s > best) { best = s; bl = lag; }
   }
   // 2) 정밀: 0.01 BPM 단위로 ±3%
   const b0 = 60 * fps / bl; let bb = b0, bs = -1;
-  for (let b = b0 * .97; b <= b0 * 1.03; b += .01) { const s = comb(on, 60 * fps / b, 40)[0]; if (s > bs) { bs = s; bb = b; } }
-  if (comb(on, 60 * fps / Math.round(bb), 40)[0] >= .95 * bs) bb = Math.round(bb); // 정수 템포가 거의 같으면 정수로
-  bpm = Math.round(bb * 100) / 100;
-  // 3) 박 위치, 그중 저음이 가장 센 박을 첫 박으로
-  const P = 60 * fps / bpm, ph = comb(on, P, Math.round(P))[1];
-  let bj = 0, bv = -1;
+  for (let b = b0 * .97; b <= b0 * 1.03; b += .01) { const s = comb(env, 60 * fps / b, 40); if (s > bs) { bs = s; bb = b; } }
+  track(bb);
+}
+// 3) 박 따라가기: 평균 템포 b 근처에서, 실제로 소리가 치는 자리를 박마다 따라간다 (곡 템포가 조금씩 흔들려도 안 밀림)
+// shortcut: 템포가 중간에 크게(대략 10% 넘게) 바뀌는 곡은 못 따라간다. 그런 곡이 나오면 구간별로 평균 템포를 다시 구하게 고칠 것.
+function track(b) {
+  const P = 60 * fps / b, ne = env.length, lo = Math.max(1, Math.round(P / 2)), hi = Math.round(P * 2);
+  const C = new Float32Array(ne), bk = new Int32Array(ne), pen = new Float32Array(hi + 1);
+  for (let d = lo; d <= hi; d++) pen[d] = 300 * Math.pow(Math.log(d / P), 2);
+  for (let i = 0; i < ne; i++) {
+    let best = 0, bp = -1; const m = Math.min(hi, i);
+    for (let d = lo; d <= m; d++) { const v = C[i - d] - pen[d]; if (v > best) { best = v; bp = i - d; } }
+    C[i] = env[i] + best; bk[i] = bp;
+  }
+  let e = ne - 1; for (let i = Math.max(0, ne - hi); i < ne; i++) if (C[i] > C[e]) e = i;
+  const fr = []; for (let i = e; i >= 0; i = bk[i]) fr.push(i);
+  fr.reverse();
+  beats = fr.length > 1 ? fr.map(i => i / fps) : [0, 60 / b];
+  for (let p = 0; p < 3; p++) { const o = beats.slice(); for (let k = 1; k < o.length - 1; k++) beats[k] = (o[k - 1] + 2 * o[k] + o[k + 1]) / 4; } // 5ms 칸 때문에 생기는 떨림 고르기
+  first = 0; extend();
+  // 저음이 가장 큰 박을 첫 박으로
+  let bv = -1;
   for (let j = 0; j < bpb; j++) {
     let s = 0;
-    for (let k = 0; ; k++) { const i = Math.round(ph + (k * bpb + j) * P); if (i + 1 >= ne) break; s += Math.max(lo[i - 1] || 0, lo[i], lo[i + 1]); }
-    if (s > bv) { bv = s; bj = j; }
+    for (let k = j; k < beats.length; k += bpb) { const i = Math.round(beats[k] * fps); for (let m = Math.max(0, i); m < i + 12 && m < ne; m++) s += lowEnv[m]; } // 박 뒤 60ms의 저음 에너지
+    if (s > bv) { bv = s; first = j; }
   }
-  setOff((ph + bj * P) / fps);
+  regrid();
 }
-function setOff(v) { const b = barLen(); off = ((v % b) + b) % b; if (b - off < 1e-4) off = 0; need = true; }
+function extend() { // 곡 처음부터 끝까지 박이 깔리게 양 끝을 같은 간격으로 늘린다
+  const d = buf.duration;
+  while (beats[0] > 0 && beats[1] - beats[0] > .05) { beats.unshift(2 * beats[0] - beats[1]); first = (first + 1) % bpb; }
+  while (beats[beats.length - 1] < d && beats[beats.length - 1] - beats[beats.length - 2] > .05) beats.push(2 * beats[beats.length - 1] - beats[beats.length - 2]);
+}
+function regrid() { // 잘라 붙인 순서대로 박을 타임라인에 놓고 마디 번호를 다시 센다
+  grid = []; let T = 0, n = Math.max(0, beats.findIndex(b => b >= -1e-6)); // 0초 앞의 박은 화면에 없지만 번호는 센다 (first가 beats 번호 기준이라)
+  for (const s of segs) {
+    let k = 0; while (k < beats.length && beats[k] < s.s - 1e-6) k++;
+    for (; k < beats.length && beats[k] < s.e - 1e-6; k++, n++) grid.push({ t: T + beats[k] - s.s, n, down: mod(n - first, bpb) === 0, bar: Math.floor((n - first) / bpb) });
+    T += s.e - s.s;
+  }
+  gridVer++; need = true;
+}
+function near(t, onlyBar) { let b = null, bd = 1e9; for (const q of grid) { if (onlyBar && !q.down) continue; const d = Math.abs(q.t - t); if (d < bd) { bd = d; b = q; } } return b; }
+function shift(dt) { if (!buf) return; beats = beats.map(b => b + dt); extend(); regrid(); }
 
 // ── 그리기 ──
 function draw() {
@@ -165,7 +204,7 @@ function draw() {
   g.fillStyle = '#3d3d40'; g.fillRect(0, 0, w, RH);
   g.fillStyle = '#18181a'; g.fillRect(0, RH - 1, w, 1);
   if (!buf) return;
-  const x = t => (t - scroll) * pps, bl = barLen(), bt = beatLen();
+  const x = t => (t - scroll) * pps;
   // 구간(리전)
   const top = RH + 6, hh = h - RH - 12, mid = top + 16 + (hh - 16) / 2, amp = (hh - 22) / 2;
   let t = 0;
@@ -191,23 +230,32 @@ function draw() {
     }
     t += dur;
   });
-  // 마디·박 눈금
-  let step = 1; while (bl * step * pps < 34) step *= 2;
+  // 마디·박 눈금 (박마다 실제 위치에 그린다)
+  const bp = (beats[beats.length - 1] - beats[0]) / (beats.length - 1) * pps; // 박 하나의 평균 폭(px)
+  let step = 1; while (bp * bpb * step < 34) step *= 2;
   g.font = '12px -apple-system, sans-serif';
-  for (let n = Math.floor((scroll - off) / bl); ; n++) {
-    const X = x(off + n * bl); if (X > w) break;
-    const major = ((n % step) + step) % step === 0;
-    if (major || bl * pps >= 6) { g.fillStyle = major ? 'rgba(255,255,255,.3)' : 'rgba(255,255,255,.1)'; g.fillRect(X, RH, 1, h - RH); }
-    if (major) { g.fillStyle = '#9a9a9e'; g.fillRect(X, 0, 1, RH); g.fillStyle = '#e6e6e8'; g.fillText(n + 1, X + 4, 25); }
-    if (bt * pps > 14) for (let b = 1; b < bpb; b++) { const bx = x(off + n * bl + b * bt); g.fillStyle = 'rgba(255,255,255,.07)'; g.fillRect(bx, RH, 1, h - RH); g.fillStyle = '#77777b'; g.fillRect(bx, RH - 8, 1, 8); }
+  let cur = -1;
+  for (let i = 0; i < grid.length; i++) {
+    const q = grid[i], X = x(q.t);
+    if (q.t <= head + 1e-4) cur = i;
+    if (X < -40 || X > w) continue;
+    if (q.down) {
+      const major = mod(q.bar, step) === 0;
+      if (major || bp * bpb >= 6) { g.fillStyle = major ? 'rgba(255,255,255,.3)' : 'rgba(255,255,255,.1)'; g.fillRect(X, RH, 1, h - RH); }
+      if (major) { g.fillStyle = '#9a9a9e'; g.fillRect(X, 0, 1, RH); g.fillStyle = '#e6e6e8'; g.fillText(q.bar + 1, X + 4, 25); }
+    } else if (bp > 14) { g.fillStyle = 'rgba(255,255,255,.07)'; g.fillRect(X, RH, 1, h - RH); g.fillStyle = '#77777b'; g.fillRect(X, RH - 8, 1, 8); }
   }
   // 재생 막대
   const hx = x(head);
   g.fillStyle = '#fff'; g.fillRect(hx - .5, 0, 1.5, h);
   g.beginPath(); g.moveTo(hx - 7, 0); g.lineTo(hx + 7, 0); g.lineTo(hx, 11); g.fill();
-  // 숫자판
-  const bts = (head - off) / bt + 1e-6;
-  $('pos').textContent = (Math.floor(bts / bpb) + 1) + '.' + (Math.floor(((bts % bpb) + bpb) % bpb) + 1);
+  // 숫자판: 지금 자리의 마디.박, 그 근처 템포
+  const q = grid[Math.max(0, cur)];
+  if (q) {
+    $('pos').textContent = cur < 0 ? '–' : (q.bar + 1) + '.' + (mod(q.n - first, bpb) + 1);
+    const a = grid[Math.max(0, cur - 2)], b = grid[Math.min(grid.length - 1, Math.max(0, cur) + 2)];
+    if (b.t > a.t && document.activeElement !== $('bpm')) $('bpm').value = (60 * (b.n - a.n) / (b.t - a.t)).toFixed(1);
+  }
   $('time').textContent = Math.floor(head / 60) + ':' + (head % 60).toFixed(1).padStart(4, '0');
 }
 function loop() {
@@ -224,8 +272,8 @@ function fixScroll() { if (!buf) return; const w = cv.clientWidth, pad = 10 / pp
 function zoom(np, tc, px) { if (!buf) return; pps = clamp(np, (cv.clientWidth - 20) / Math.max(total(), 1), 600); scroll = tc - px / pps; need = true; }
 addEventListener('resize', () => need = true);
 
-// ── 손가락: 누르기 = 위치 옮기기·구간 고르기, 끌기 = 넘기기, 두 손가락 = 확대 ──
-const pts = new Map(); let moved = 0, pinched = false, p0, onRuler = false; // 위 눈금자를 끌면 마디 선이 움직인다
+// ── 손가락: 누르기 = 위치 옮기기·구간 고르기, 끌기 = 넘기기, 두 손가락 = 확대, 위 눈금자 끌기 = 박 선 옮기기 ──
+const pts = new Map(); let moved = 0, pinched = false, p0, onRuler = false;
 cv.onpointerdown = e => {
   cv.setPointerCapture(e.pointerId);
   if (!pts.size) { moved = 0; pinched = false; onRuler = e.clientY - cv.getBoundingClientRect().top < RH; }
@@ -235,7 +283,7 @@ cv.onpointerdown = e => {
 cv.onpointermove = e => {
   if (!pts.has(e.pointerId)) return;
   const px = pts.get(e.pointerId); pts.set(e.pointerId, e.clientX);
-  if (pts.size === 1 && !pinched) { moved += Math.abs(e.clientX - px); if (moved > 6) { if (onRuler && buf) setOff(off + (e.clientX - px) / pps); else scroll -= (e.clientX - px) / pps; need = true; } }
+  if (pts.size === 1 && !pinched) { moved += Math.abs(e.clientX - px); if (moved > 6) { if (onRuler) shift((e.clientX - px) / pps); else scroll -= (e.clientX - px) / pps; need = true; } }
   else if (pts.size === 2) { const [a, b] = [...pts.values()]; zoom(p0.pps * (Math.abs(a - b) || 1) / p0.d, p0.tc, (a + b) / 2); }
 };
 cv.onpointerup = cv.onpointercancel = e => {
@@ -246,14 +294,14 @@ function tap(t) {
   t = clamp(t, 0, total());
   let a = 0; sel = -1;
   segs.forEach((s, i) => { if (t >= a && t < a + s.e - s.s) sel = i; a += s.e - s.s; });
-  const u = snap === 1 ? barLen() : snap === 2 ? beatLen() : 0;
-  if (u) t = clamp(off + Math.round((t - off) / u) * u, 0, total());
+  const q = snap ? near(t, snap === 1) : null;
+  if (q) t = q.t;
   seek(t);
 }
 function seek(t) { const was = playing; stop(); head = t; if (was) play(); need = true; }
 
 // ── 재생 ──
-// 편집한 결과를 WAV로 만들어 <audio>로 튼다 (아이폰에서 Web Audio 출력은 소리가 안 났음)
+// 편집한 결과를 WAV로 만들어 <audio>로 튼다 (아이폰에서 Web Audio 출력은 소리가 안 났음). 메트로놈 소리도 이 WAV에 섞는다.
 const player = new Audio(); player.setAttribute('playsinline', '');
 let playUrl = null, playKey = '', pend = false;
 player.onseeked = () => pend = false;
@@ -262,8 +310,8 @@ function play() {
   if (!buf) return;
   stop();
   if (head >= total() - .01) head = 0;
-  const key = name + JSON.stringify(segs);
-  if (key !== playKey) { if (playUrl) URL.revokeObjectURL(playUrl); playUrl = URL.createObjectURL(new Blob([wav()], { type: 'audio/wav' })); playKey = key; player.src = playUrl; }
+  const key = name + JSON.stringify(segs) + (metro ? 'm' + gridVer : '');
+  if (key !== playKey) { if (playUrl) URL.revokeObjectURL(playUrl); playUrl = URL.createObjectURL(new Blob([wav(metro)], { type: 'audio/wav' })); playKey = key; player.src = playUrl; }
   pend = head > .01; // 자리 옮기기가 끝날 때까지 막대를 0으로 튀지 않게
   const t = head;
   if (pend) { if (player.readyState >= 1) player.currentTime = t; else player.addEventListener('loadedmetadata', () => player.currentTime = t, { once: true }); }
@@ -274,14 +322,19 @@ function play() {
 function stop() { player.pause(); playing = false; $('play').classList.remove('on'); $('play').textContent = '▶'; }
 $('play').onclick = () => playing ? stop() : play();
 $('home').onclick = () => { seek(0); scroll = -1e9; };
+$('metro').onclick = e => { metro = !metro; e.target.classList.toggle('on', metro); say(metro ? '메트로놈 켬' : '메트로놈 끔'); if (playing) play(); };
 
 // ── 편집 ──
-function edit(fn) { if (!buf) return; const before = JSON.stringify(segs); if (fn() === false) return; undo.push(before); stop(); head = clamp(head, 0, total()); need = true; }
+function edit(fn) { if (!buf) return; const before = JSON.stringify(segs); if (fn() === false) return; undo.push(before); stop(); head = clamp(head, 0, total()); regrid(); }
 $('cut').onclick = () => edit(() => {
   let a = 0;
   for (let i = 0; i < segs.length; i++) {
     const s = segs[i], d = s.e - s.s;
-    if (head > a + .002 && head < a + d - .002) { const m = s.s + head - a; segs.splice(i, 1, { s: s.s, e: m }, { s: m, e: s.e }); sel = -1; return; }
+    if (head > a + .002 && head < a + d - .002) {
+      let m = s.s + head - a;
+      for (const b of beats) if (Math.abs(b - m) < 1e-4) m = b; // 박 위에서 자르면 정확히 그 박 값으로 (마디 번호가 안 어긋나게)
+      segs.splice(i, 1, { s: s.s, e: m }, { s: m, e: s.e }); sel = -1; return;
+    }
     a += d;
   }
   say('이미 잘린 자리예요'); return false;
@@ -297,24 +350,30 @@ $('keep').onclick = () => edit(() => {
   if (segs.length < 2) return false;
   segs = [segs[sel]]; sel = 0; head = 0;
 });
-$('undo').onclick = () => { if (!undo.length) return say('되돌릴 것이 없어요'); stop(); segs = JSON.parse(undo.pop()); sel = -1; head = clamp(head, 0, total()); need = true; };
+$('undo').onclick = () => { if (!undo.length) return say('되돌릴 것이 없어요'); stop(); segs = JSON.parse(undo.pop()); sel = -1; head = clamp(head, 0, total()); regrid(); };
 
 // ── 눈금 맞추기 ──
-$('bpm').onchange = e => { const v = parseFloat(e.target.value); if (v >= 30 && v <= 300) { bpm = v; setOff(off); } e.target.value = bpm; };
-function setBpm(v) { if (v < 30 || v > 300) return; bpm = Math.round(v * 100) / 100; $('bpm').value = bpm; setOff(off); }
-$('half').onclick = () => setBpm(bpm / 2);
-$('dbl').onclick = () => setBpm(bpm * 2);
-$('sig').onchange = e => { bpb = +e.target.value; setOff(off); };
-$('bl').onclick = () => setOff(off - beatLen());
-$('br').onclick = () => setOff(off + beatLen());
-$('fl').onclick = () => setOff(off - .005);
-$('fr').onclick = () => setOff(off + .005);
+$('bpm').onchange = e => { const v = parseFloat(e.target.value); e.target.blur(); if (buf && v >= 30 && v <= 300) { track(v); say('템포 ' + v + ' 근처로 박을 다시 찾았어요'); } need = true; };
+$('dbl').onclick = () => { // 박을 두 배로 촘촘하게
+  if (!buf || beats[1] - beats[0] < .2) return;
+  const nb = []; beats.forEach((b, k) => { nb.push(b); if (k < beats.length - 1) nb.push((b + beats[k + 1]) / 2); });
+  beats = nb; first = (first * 2) % bpb; regrid();
+};
+$('half').onclick = () => { // 박을 하나 걸러 하나만
+  if (!buf || beats[1] - beats[0] > 1) return;
+  const par = first % 2; beats = beats.filter((_, k) => k % 2 === par); first = ((first - par) / 2) % bpb; regrid();
+};
+$('sig').onchange = e => { bpb = +e.target.value; first %= bpb; regrid(); };
+$('bl').onclick = () => { first = mod(first - 1, bpb); regrid(); };
+$('br').onclick = () => { first = mod(first + 1, bpb); regrid(); };
+$('fl').onclick = () => shift(-.005);
+$('fr').onclick = () => shift(.005);
 $('snap').onclick = e => { snap = (snap + 1) % 3; e.target.textContent = '스냅: ' + ['끔', '마디', '박'][snap]; };
 $('zi').onclick = () => zoom(pps * 1.6, head, (head - scroll) * pps);
 $('zo').onclick = () => zoom(pps / 1.6, head, (head - scroll) * pps);
 
-// ── 내보내기 (WAV 16비트) ──
-function wav() {
+// ── WAV 16비트 만들기 (click: 메트로놈 소리 섞기, 재생용으로만) ──
+function wav(click) {
   const sr = buf.sampleRate, nc = buf.numberOfChannels, f = Math.round(sr * .003);
   const ch = [...Array(nc)].map((_, c) => buf.getChannelData(c));
   const parts = segs.map(s => [Math.round(s.s * sr), Math.min(buf.length, Math.round(s.e * sr))]);
@@ -331,36 +390,45 @@ function wav() {
       for (let c = 0; c < nc; c++) out[o++] = clamp(ch[c][k] * gn, -1, 1) * 32767;
     }
   });
+  if (click) for (const q of grid) { // 첫 박은 높은 소리, 나머지는 낮은 소리
+    const i0 = Math.round(q.t * sr), hz = q.down ? 1760 : 1100, len = Math.round(sr * .03);
+    for (let i = 0; i < len && i0 + i < N; i++) {
+      const s = .6 * 32767 * Math.sin(2 * Math.PI * hz * i / sr) * (1 - i / len);
+      for (let c = 0; c < nc; c++) { const p = (i0 + i) * nc + c; out[p] = clamp(out[p] + s, -32768, 32767); }
+    }
+  }
   return ab;
 }
 $('save').onclick = () => {
   if (!buf) return;
-  const file = new File([wav()], name + '_cut.wav', { type: 'audio/wav' });
+  const file = new File([wav(false)], name + '_cut.wav', { type: 'audio/wav' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) return navigator.share({ files: [file] }).catch(() => {});
   const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
 };
 
-// ── 자체 시험: 주소 끝에 #demo → 124 BPM 가짜 곡으로 분석이 맞는지 확인 ──
+// ── 자체 시험: 주소 끝에 #demo → 템포가 124에서 127로 점점 빨라지는 가짜 곡. 박이 끝까지 안 밀리는지 확인 ──
 if (location.hash.startsWith('#demo')) {
   ctx = new (window.AudioContext || window.webkitAudioContext)();
-  const sr = ctx.sampleRate, b = ctx.createBuffer(2, sr * 40, sr), d = b.getChannelData(0), bt = 60 / 124;
-  for (let k = 0; .3 + k * bt < 39; k++) {
-    const i0 = Math.round((.3 + k * bt) * sr), am = k % 4 ? .45 : .9;
+  const sr = ctx.sampleRate, b = ctx.createBuffer(2, sr * 40, sr), d = b.getChannelData(0), truth = [];
+  for (let t = .3, k = 0; t < 39; k++) {
+    const bt = 60 / (124 + 3 * t / 40), i0 = Math.round(t * sr), am = k % 4 ? .45 : .9; truth.push(t);
     for (let i = 0; i < sr * .15; i++) d[i0 + i] += am * Math.sin(2 * Math.PI * 60 * i / sr) * Math.exp(-i / sr * 30);
-    const h0 = Math.round((.3 + (k + .5) * bt) * sr);
+    const h0 = Math.round((t + bt / 2) * sr);
     for (let i = 0; i < sr * .03; i++) d[h0 + i] += .15 * (Math.random() * 2 - 1) * Math.exp(-i / sr * 150);
+    t += bt;
   }
   b.copyToChannel(d, 1);
   setBuffer(b, 'demo');
-  const ok = Math.abs(bpm - 124) < .05 && Math.abs(off - .3) < .02;
-  console.assert(ok, 'tempo detect', bpm, off);
-  document.title = (ok ? 'OK ' : 'FAIL ') + bpm + ' ' + off.toFixed(3);
-  head = off + 4 * barLen(); $('cut').onclick(); head = off + 8 * barLen(); $('cut').onclick(); sel = 1; head = off + 4 * barLen();
+  const err = Math.max(...truth.map(t => Math.abs(near(t).t - t))), ok = err < .015 && near(.3).down && near(truth[truth.length - 4]).down === ((truth.length - 4) % 4 === 0);
+  console.assert(ok, 'beat tracking', err);
+  document.title = (ok ? 'OK' : 'FAIL') + ' maxErr=' + (err * 1000).toFixed(1) + 'ms beats=' + grid.length + '/' + truth.length;
+  const barT = n => grid.find(q => q.down && q.bar === n).t;
+  head = barT(4); $('cut').onclick(); head = barT(8); $('cut').onclick(); sel = 1; head = barT(4);
   draw();
-  if (location.hash === '#demoplay') { play(); setTimeout(() => document.title += ' play=' + player.currentTime.toFixed(2) + ' err=' + (player.error ? player.error.code : 0), 2000); }
+  if (location.hash === '#demoplay') { metro = true; play(); setTimeout(() => document.title += ' play=' + player.currentTime.toFixed(2) + ' err=' + (player.error ? player.error.code : 0), 2000); }
 }
-requestAnimationFrame(loop);
 document.addEventListener('dblclick', e => e.preventDefault(), { passive: false });
+requestAnimationFrame(loop);
 </script>
 </body>
 </html>
