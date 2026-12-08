@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <title>마디컷</title>
 <style>
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; touch-action: manipulation; } /* 빠르게 두 번 눌러도 화면 확대 안 되게 */
   html, body { margin: 0; height: 100%; background: #232323; color: #ddd; font-family: -apple-system, "Apple SD Gothic Neo", sans-serif; overflow: hidden; -webkit-user-select: none; user-select: none; }
   body { display: flex; flex-direction: column; height: 100dvh; padding-top: env(safe-area-inset-top); }
   header, .row { display: flex; gap: 6px; align-items: center; padding: 6px 8px; background: linear-gradient(#4b4b4d, #3a3a3c); border-bottom: 1px solid #1a1a1a; }
@@ -70,7 +70,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const cv = $('cv'), g = cv.getContext('2d');
-const PK = 256, RH = 30; // 파형 봉우리 한 칸의 샘플 수, 눈금자 높이
+const PK = 256, RH = 42; // 파형 봉우리 한 칸의 샘플 수, 눈금자 높이
 let ctx, buf, peaks, name = 'music';
 let segs = [], undo = [], sel = -1;          // segs: 원본에서 가져올 구간 {s,e} (초)
 let bpm = 120, off = 0, bpb = 4, snap = 1;   // off: 첫 마디 시작 위치(초), snap 0 끔 1 마디 2 박
@@ -95,7 +95,7 @@ $('f').onchange = async e => {
     say('마디 분석 중…', true);
     await new Promise(r => setTimeout(r, 30));
     setBuffer(b, file.name.replace(/\.[^.]+$/, ''));
-    say('템포 ' + bpm + ' 로 마디를 나눴어요');
+    say('템포 ' + bpm + ' · 위 눈금을 끌면 마디 선이 움직여요');
   } catch (err) { say('이 파일은 열 수 없어요'); }
   e.target.value = '';
 };
@@ -198,7 +198,7 @@ function draw() {
     const X = x(off + n * bl); if (X > w) break;
     const major = ((n % step) + step) % step === 0;
     if (major || bl * pps >= 6) { g.fillStyle = major ? 'rgba(255,255,255,.3)' : 'rgba(255,255,255,.1)'; g.fillRect(X, RH, 1, h - RH); }
-    if (major) { g.fillStyle = '#9a9a9e'; g.fillRect(X, 0, 1, RH); g.fillStyle = '#e6e6e8'; g.fillText(n + 1, X + 4, 19); }
+    if (major) { g.fillStyle = '#9a9a9e'; g.fillRect(X, 0, 1, RH); g.fillStyle = '#e6e6e8'; g.fillText(n + 1, X + 4, 25); }
     if (bt * pps > 14) for (let b = 1; b < bpb; b++) { const bx = x(off + n * bl + b * bt); g.fillStyle = 'rgba(255,255,255,.07)'; g.fillRect(bx, RH, 1, h - RH); g.fillStyle = '#77777b'; g.fillRect(bx, RH - 8, 1, 8); }
   }
   // 재생 막대
@@ -226,17 +226,17 @@ function zoom(np, tc, px) { if (!buf) return; pps = clamp(np, (cv.clientWidth - 
 addEventListener('resize', () => need = true);
 
 // ── 손가락: 누르기 = 위치 옮기기·구간 고르기, 끌기 = 넘기기, 두 손가락 = 확대 ──
-const pts = new Map(); let moved = 0, pinched = false, p0;
+const pts = new Map(); let moved = 0, pinched = false, p0, onRuler = false; // 위 눈금자를 끌면 마디 선이 움직인다
 cv.onpointerdown = e => {
   cv.setPointerCapture(e.pointerId);
-  if (!pts.size) { moved = 0; pinched = false; }
+  if (!pts.size) { moved = 0; pinched = false; onRuler = e.clientY - cv.getBoundingClientRect().top < RH; }
   pts.set(e.pointerId, e.clientX);
   if (pts.size === 2) { pinched = true; const [a, b] = [...pts.values()]; p0 = { d: Math.abs(a - b) || 1, pps, tc: scroll + (a + b) / 2 / pps }; }
 };
 cv.onpointermove = e => {
   if (!pts.has(e.pointerId)) return;
   const px = pts.get(e.pointerId); pts.set(e.pointerId, e.clientX);
-  if (pts.size === 1 && !pinched) { moved += Math.abs(e.clientX - px); if (moved > 6) { scroll -= (e.clientX - px) / pps; need = true; } }
+  if (pts.size === 1 && !pinched) { moved += Math.abs(e.clientX - px); if (moved > 6) { if (onRuler && buf) setOff(off + (e.clientX - px) / pps); else scroll -= (e.clientX - px) / pps; need = true; } }
   else if (pts.size === 2) { const [a, b] = [...pts.values()]; zoom(p0.pps * (Math.abs(a - b) || 1) / p0.d, p0.tc, (a + b) / 2); }
 };
 cv.onpointerup = cv.onpointercancel = e => {
@@ -354,6 +354,7 @@ if (location.hash === '#demo') {
   draw();
 }
 requestAnimationFrame(loop);
+document.addEventListener('dblclick', e => e.preventDefault(), { passive: false });
 </script>
 </body>
 </html>
